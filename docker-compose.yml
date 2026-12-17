@@ -1,0 +1,84 @@
+# Tam kurulum:
+#   nginx (frontend) -> 2 x API kopyası -> Redis pub/sub <- simülatör worker
+#                                     \-> PostgreSQL <-/
+# İzleme ile:  docker compose --profile monitoring up --build
+#
+# Not: worker 1'den fazla çalıştırılmamalı (tek simülasyon kaynağı).
+
+x-backend-env: &backend-env
+  DATABASE_URL: postgresql+psycopg://fleet:${POSTGRES_PASSWORD:-fleet_dev}@db:5432/fleet
+  REDIS_URL: redis://redis:6379/0
+  JWT_SECRET: ${JWT_SECRET:-dev-secret-degistir}
+  SEED_USERS: ${SEED_USERS:-operator:operator123:operator,izleyici:izleyici123:viewer}
+  VEHICLE_COUNT: ${VEHICLE_COUNT:-5}
+  SIM_SPEEDUP: ${SIM_SPEEDUP:-10}
+  CORS_ORIGINS: http://localhost:8080
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: fleet
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fleet_dev}
+      POSTGRES_DB: fleet
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fleet -d fleet"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+
+  worker:
+    build: ./backend
+    command: ["python", "-m", "app.worker"]
+    environment:
+      <<: *backend-env
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9100/metrics')"]
+      interval: 15s
+      timeout: 3s
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  backend:
+    build: ./backend
+    environment:
+      <<: *backend-env
+      SIMULATOR_ENABLED: "false"
+      TRUST_PROXY: "true"
+    deploy:
+      replicas: 2
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      worker: { condition: service_started }
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_TILE_URL: ${VITE_TILE_URL:-}
+    ports:
+      - "8080:80"
+    depends_on:
+      backend: { condition: service_healthy }
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    profiles: ["monitoring"]
+    volumes:
+      - ./ops/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+volumes:
+  pgdata:
